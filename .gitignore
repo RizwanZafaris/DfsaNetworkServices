@@ -1,0 +1,11 @@
+/target/
+/state/
+*.sqlite*
+.env*
+*.pem
+*.key
+*.crt
+*.pfx
+*.p12
+.DS_Store
+*.log
