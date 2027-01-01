@@ -26,6 +26,7 @@ fn request(r: &Route, scenario: &str) -> Test {
         operation: r.operation.clone(),
         version: r.version,
         request_id: trace(),
+        values: Default::default(),
         scenario: scenario.into(),
     }
 }
@@ -249,4 +250,125 @@ fn schedules_are_separate_and_fail_closed() {
     assert_eq!(monitor::summary(&c, "stripe").unwrap()["interval"], 60);
     monitor::configure(&mut c, "stripe", 0).unwrap();
     assert_eq!(monitor::summary(&c, "stripe").unwrap()["interval"], 0);
+}
+
+#[tokio::test]
+async fn editable_parameters_are_mapped_redacted_and_bound_to_revision() {
+    let db = fresh();
+    let r = enable(&db, "zand", "account.create", "simulation");
+    let mut body = request(&r, "success");
+    let id = body.request_id.clone();
+    body.values
+        .insert("/AccountName".into(), "Sample Co 77".into());
+    body.values
+        .insert("/Profile/Type".into(), "Individual".into());
+    let Json(reply) = execute(State(db.clone()), Json(body)).await.unwrap();
+    assert_eq!(reply["request"]["data"]["AccountName"], "Sample Co 77");
+    assert_eq!(reply["request"]["data"]["Profile"]["Type"], "Individual");
+    let mut conflict = request(&r, "success");
+    conflict.request_id = id;
+    conflict
+        .values
+        .insert("/AccountName".into(), "Another Co".into());
+    assert_eq!(
+        execute(State(db.clone()), Json(conflict))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    let mut c = db.lock().unwrap();
+    assert!(!store::logs(&c, i64::MAX)
+        .unwrap()
+        .iter()
+        .any(|row| row.to_string().contains("Sample Co")));
+    assert_eq!(
+        store::last_test(&c, &r).unwrap().unwrap()["trace"],
+        reply["trace"]
+    );
+    let changed = store::save(&mut c, r).unwrap();
+    assert_eq!(store::last_test(&c, &changed).unwrap(), None);
+}
+#[test]
+fn parameter_types_and_boundaries() {
+    let build = |p: &str, id: &str, field: &str, val: &str| {
+        let o = catalog::find(p, id).unwrap();
+        parameters::apply(
+            o,
+            adapters::preview(p, o, "AED"),
+            &[(field.to_string(), val.to_string())].into(),
+        )
+    };
+    for (p, o, k, v) in [
+        ("zand", "account.create", "/AccountName", " "),
+        ("zand", "account.create", "/Profile/Type", "Other"),
+        ("zand", "access.login", "/password", "secret"),
+        ("zand", "account.list", "/toDate", "2020-12-01"),
+        ("zand", "account.list", "/fromDate", "2026-02-30"),
+        ("zand", "fx.indicative", "/to", "AED"),
+        ("zand", "account.read", "path.accountIdentifier", "test/no"),
+        ("stripe", "card.accept", "/amount", "0"),
+        ("stripe", "card.accept", "/currency", "unknown"),
+        ("mpgs", "card.accept", "/order/amount", "0.0001"),
+        ("stripe", "card.accept", "/payment_method", "sample"),
+    ] {
+        assert!(build(p, o, k, v).is_err(), "{o} accepted {k}");
+    }
+    assert_eq!(
+        build("stripe", "card.accept", "/amount", "4200").unwrap()["data"]["amount"],
+        4200
+    );
+    assert_eq!(
+        build("stripe", "card.accept", "/currency", "GBP").unwrap()["data"]["currency"],
+        "gbp"
+    );
+    assert_eq!(
+        build("zand", "account.read", "path.accountIdentifier", "A12").unwrap()["path"],
+        "/v2/accounts/A12"
+    );
+}
+#[test]
+fn uptime_excludes_gaps_and_uses_a_rolling_day() {
+    let db = fresh();
+    let c = db.lock().unwrap();
+    let now = chrono::Utc::now();
+    for (ago, status) in [
+        (86500, "Healthy"),
+        (1800, "Healthy"),
+        (150, "Failed"),
+        (50, "Healthy"),
+    ] {
+        c.execute(
+            "INSERT INTO probes(provider,ts,outcome,ms,trace) VALUES('zand',?,?,23,'demo')",
+            rusqlite::params![(now - chrono::Duration::seconds(ago)).to_rfc3339(), status],
+        )
+        .unwrap();
+    }
+    let d = monitor::day_window(&c, "zand", now.timestamp_millis()).unwrap();
+    assert_eq!(d["checks"], 3);
+    assert_eq!(d["successful"], 2);
+    assert_eq!(d["up_ms"], 550000);
+    assert_eq!(d["observed_ms"], 650000);
+}
+
+#[tokio::test]
+async fn preview_does_not_enable_a_route_or_count_as_a_test() {
+    let db = fresh();
+    for p in catalog::providers() {
+        for op in p.ops {
+            let input = Preview {
+                provider: p.id.into(),
+                operation: op.id.into(),
+                values: Default::default(),
+                version: 0,
+            };
+            let Json(reply) = preview(State(db.clone()), Json(input)).await.unwrap();
+            assert_eq!(reply["result"], "Validated");
+            let c = db.lock().unwrap();
+            let r = read(&c, p.id, op.id).unwrap();
+            assert!(!r.enabled);
+            assert_eq!(store::last_test(&c, &r).unwrap(), None);
+            assert_eq!(reply["request"], adapters::preview(p.id, op, &r.unit));
+        }
+    }
 }

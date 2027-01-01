@@ -47,14 +47,73 @@ fn approved(v: &str) -> Option<Url> {
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS probes(seq INTEGER PRIMARY KEY,provider TEXT NOT NULL,ts TEXT NOT NULL,
         outcome TEXT NOT NULL,ms INTEGER NOT NULL,code INTEGER,trace TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS probes_by_time ON probes(provider,julianday(ts));
         CREATE INDEX IF NOT EXISTS probes_provider ON probes(provider,seq);
-        CREATE TABLE IF NOT EXISTS schedules(provider TEXT PRIMARY KEY,seconds INTEGER NOT NULL);")
+        CREATE TABLE IF NOT EXISTS schedules(provider TEXT PRIMARY KEY,seconds INTEGER NOT NULL);")?;
+    if c.query_row(
+        "SELECT count(*) FROM pragma_table_info('probes') WHERE name='fresh_for'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )? == 0
+    {
+        c.execute_batch("ALTER TABLE probes ADD COLUMN fresh_for INTEGER NOT NULL DEFAULT 300;")?;
+    }
+    Ok(())
+}
+// A probe describes the state until the next observation or its freshness limit.
+// Time outside the observation intervals is unknown, never implicitly up or down.
+pub(crate) fn day_window(c: &Connection, id: &str, now: i64) -> rusqlite::Result<Value> {
+    const DAY: i64 = 86_400_000;
+    let start = now - DAY;
+    let mut q = c.prepare(
+        "SELECT ts,outcome,ms,fresh_for FROM probes WHERE provider=?1
+      AND julianday(ts) >= julianday(?2,'unixepoch') ORDER BY julianday(ts),seq",
+    )?;
+    let mut rows = q.query(params![id, (start - 7_200_000) / 1000])?;
+    let mut checks = 0;
+    let mut times = Vec::new();
+    let mut up = 0;
+    let mut monitored = 0;
+    let mut previous = None;
+    let mut close = |prev: Option<(i64, i64, bool)>, end: i64| {
+        if let Some((t, limit, healthy)) = prev {
+            let elapsed = (end.min(t + limit) - t.max(start)).max(0);
+            monitored += elapsed;
+            if healthy {
+                up += elapsed;
+            }
+        }
+    };
+    while let Some(row) = rows.next()? {
+        let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(0)?) else {
+            continue;
+        };
+        let t = stamp.timestamp_millis();
+        if t > now {
+            break;
+        }
+        let healthy = row.get::<_, String>(1)? == "Healthy";
+        close(previous, t);
+        previous = Some((t, row.get::<_, i64>(3)?.clamp(300, 7200) * 1000, healthy));
+        if t >= start {
+            checks += 1;
+            if healthy {
+                times.push(row.get::<_, i64>(2)?);
+            }
+        }
+    }
+    close(previous, now);
+    times.sort_unstable();
+    Ok(
+        json!({"checks":checks,"successful":times.len(),"up_ms":up,"observed_ms":monitored,
+    "p95":times.get((times.len()*95).div_ceil(100).saturating_sub(1))}),
+    )
 }
 pub fn summary(c: &Connection, id: &str) -> rusqlite::Result<Value> {
     let mut q = c.prepare(
-        "SELECT ts,outcome,ms,code,trace FROM probes WHERE provider=? ORDER BY seq DESC LIMIT 50",
+        "SELECT ts,outcome,ms,code,trace,fresh_for FROM probes WHERE provider=? ORDER BY seq DESC LIMIT 50",
     )?;
-    let rows=q.query_map([id],|r|Ok(json!({"time":r.get::<_,String>(0)?,"result":r.get::<_,String>(1)?,"ms":r.get::<_,i64>(2)?,"code":r.get::<_,Option<i64>>(3)?,"trace":r.get::<_,String>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows=q.query_map([id],|r|Ok(json!({"time":r.get::<_,String>(0)?,"result":r.get::<_,String>(1)?,"ms":r.get::<_,i64>(2)?,"code":r.get::<_,Option<i64>>(3)?,"trace":r.get::<_,String>(4)?,"fresh_for":r.get::<_,i64>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut times: Vec<_> = rows
         .iter()
         .filter(|v| v["result"] == "Healthy")
@@ -63,7 +122,7 @@ pub fn summary(c: &Connection, id: &str) -> rusqlite::Result<Value> {
     times.sort();
     let failed = rows.iter().take_while(|x| x["result"] != "Healthy").count();
     Ok(
-        json!({"interval":schedule(c,id)?,"configured":target(id).is_some(),"history":rows,"successful":times.len(),"streak":failed,
+        json!({"day":day_window(c,id,chrono::Utc::now().timestamp_millis())?,"interval":schedule(c,id)?,"configured":target(id).is_some(),"history":rows,"successful":times.len(),"streak":failed,
         "p95":times.get((times.len()*95).div_ceil(100).saturating_sub(1))}),
     )
 }
@@ -98,15 +157,17 @@ pub async fn probe(db: Db, id: &str) -> Result<Value> {
     let trace = store::trace();
     let mut c = db.lock().map_err(|_| "Monitor busy")?;
     let tx = c.transaction().map_err(|_| "Monitor busy")?;
+    let freshness = (schedule(&tx, id).map_err(|_| "Schedule unavailable")? * 2).max(300);
     tx.execute(
-        "INSERT INTO probes(provider,ts,outcome,ms,code,trace) VALUES(?,?,?,?,?,?)",
+        "INSERT INTO probes(provider,ts,outcome,ms,code,trace,fresh_for) VALUES(?,?,?,?,?,?,?)",
         params![
             id,
             chrono::Utc::now().to_rfc3339(),
             outcome,
             ms,
             code,
-            trace
+            trace,
+            freshness
         ],
     )
     .map_err(|_| "Probe storage failed")?;

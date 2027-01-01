@@ -2,6 +2,8 @@ mod adapters;
 mod bank;
 mod catalog;
 mod monitor;
+mod parameters;
+use sha2::{Digest, Sha256};
 mod receiver;
 mod store;
 mod transport;
@@ -61,6 +63,7 @@ fn router(db: Db) -> Router {
         .route("/v1/console", get(console))
         .route("/v1/routes", post(save))
         .route("/v1/tests", post(execute))
+        .route("/v1/previews", post(preview))
         .route("/v1/logs", get(logs))
         .route("/v1/monitor/{provider}", post(probe))
         .route("/v1/monitor/{provider}/schedule", post(schedule))
@@ -119,7 +122,7 @@ async fn console(State(db): State<Db>) -> Api {
             let r = read(&c, p.id, op.id).map_err(problem)?;
             let example = adapters::preview(p.id, *op, &r.unit);
             routes.push(
-                json!({"config":r,"op":op,"preview":example,"connection":transport::support(&r)}),
+                json!({"config":r,"op":op,"preview":example,"fields":parameters::fields(*op,&example),"last":store::last_test(&c,&r).map_err(db_error)?,"connection":transport::support(&r)}),
             );
         }
         list.push(json!({"id":p.id,"name":p.name,"auth":p.auth,"kind":p.kind,"evidence":p.evidence,"routes":routes,"monitor":monitor::summary(&c,p.id).map_err(db_error)?}));
@@ -159,6 +162,39 @@ async fn schedule(
 async fn probe(State(db): State<Db>, Path(id): Path<String>) -> Api {
     Ok(Json(monitor::probe(db, &id).await.map_err(problem)?))
 }
+// Validate the public example mapping without reserving a dispatch or mutating the route.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preview {
+    provider: String,
+    operation: String,
+    version: i64,
+    values: parameters::Values,
+}
+async fn preview(State(db): State<Db>, Json(input): Json<Preview>) -> Api {
+    let start = Instant::now();
+    let op = catalog::find(&input.provider, &input.operation)
+        .ok_or_else(|| problem("Unknown provider or operation"))?;
+    let c = db.lock().map_err(db_error)?;
+    let mut r = read(&c, &input.provider, &input.operation).map_err(problem)?;
+    if r.version != input.version {
+        return Err(problem("Route changed. Reload before saving."));
+    }
+    let request = parameters::apply(
+        op,
+        adapters::preview(&r.provider, op, &r.unit),
+        &input.values,
+    )
+    .map_err(problem)?;
+    let id = trace();
+    let ms = start.elapsed().as_millis() as i64;
+    let detail = "Sample fields passed local validation. No provider call or route change.";
+    r.environment = "simulation".into();
+    log(&c, &r, &id, "Validated", detail, ms).map_err(problem)?;
+    Ok(Json(
+        json!({"trace":id,"result":"Validated","detail":detail,"ms":ms,"environment":"simulation","request":request}),
+    ))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Test {
@@ -167,6 +203,8 @@ struct Test {
     version: i64,
     scenario: String,
     request_id: String,
+    #[serde(default)]
+    values: parameters::Values,
 }
 async fn execute(State(db): State<Db>, Json(input): Json<Test>) -> Api {
     let start = Instant::now();
@@ -181,7 +219,7 @@ async fn execute(State(db): State<Db>, Json(input): Json<Test>) -> Api {
         return Err(problem("Invalid scenario"));
     }
     let id = trace();
-    let r = {
+    let (r, request) = {
         let mut c = db.lock().map_err(db_error)?;
         let tx = c.transaction().map_err(db_error)?;
         let r = read(&tx, &input.provider, &input.operation).map_err(problem)?;
@@ -202,7 +240,27 @@ async fn execute(State(db): State<Db>, Json(input): Json<Test>) -> Api {
             tx.commit().map_err(db_error)?;
             return Ok(Json(json!({"trace":id,"result":"Blocked","detail":why})));
         }
-        if let Some(prior) = store::reserve(&tx, &r, &input.request_id, sc, &id).map_err(problem)? {
+        let request = if sc == "sandbox" {
+            if !input.values.is_empty() {
+                return Err(problem("Sandbox parameters come from the server profile"));
+            }
+            Value::Null
+        } else {
+            parameters::apply(
+                op,
+                adapters::preview(&r.provider, op, &r.unit),
+                &input.values,
+            )
+            .map_err(problem)?
+        };
+        let mode = if input.values.is_empty() {
+            sc.to_string()
+        } else {
+            format!("{}:{:x}", sc, Sha256::digest(request.to_string()))
+        };
+        if let Some(prior) =
+            store::reserve(&tx, &r, &input.request_id, &mode, &id).map_err(problem)?
+        {
             log(
                 &tx,
                 &r,
@@ -231,7 +289,7 @@ async fn execute(State(db): State<Db>, Json(input): Json<Test>) -> Api {
         )
         .map_err(problem)?;
         tx.commit().map_err(db_error)?;
-        r
+        (r, request)
     };
     let (result, detail) = if sc == "sandbox" {
         transport::check(&r).await
@@ -242,7 +300,7 @@ async fn execute(State(db): State<Db>, Json(input): Json<Test>) -> Api {
     let c = db.lock().map_err(db_error)?;
     log(&c, &r, &id, result, detail, ms).map_err(problem)?;
     Ok(Json(
-        json!({"trace":id,"result":result,"detail":detail,"ms":ms,"environment":r.environment}),
+        json!({"trace":id,"result":result,"detail":detail,"ms":ms,"environment":r.environment,"request":request}),
     ))
 }
 #[tokio::main]

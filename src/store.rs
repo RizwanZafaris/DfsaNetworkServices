@@ -30,6 +30,7 @@ pub fn open(path: &str) -> rusqlite::Result<Db> {
     CREATE TABLE IF NOT EXISTS logs(seq INTEGER PRIMARY KEY,ts TEXT NOT NULL,trace TEXT NOT NULL,provider TEXT NOT NULL,
       operation TEXT NOT NULL,environment TEXT NOT NULL,revision INTEGER NOT NULL,result TEXT NOT NULL,
       detail TEXT NOT NULL,ms INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS logs_by_route ON logs(provider,operation,revision,environment,seq);
     CREATE INDEX IF NOT EXISTS logs_by_trace ON logs(trace);
     CREATE TABLE IF NOT EXISTS attempts(token TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,trace TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS inbox(event_hash TEXT PRIMARY KEY,body_hash TEXT NOT NULL,trace TEXT NOT NULL,kind TEXT NOT NULL);
@@ -137,4 +138,23 @@ pub fn logs(c: &Connection, before: i64) -> rusqlite::Result<Vec<Value>> {
     let mut s=c.prepare("SELECT seq,ts,trace,provider,operation,environment,revision,result,detail,ms FROM logs WHERE seq<? ORDER BY seq DESC LIMIT 200")?;
     let r=s.query_map([before],|r| Ok(json!({"seq":r.get::<_,i64>(0)?,"time":r.get::<_,String>(1)?,"trace":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"operation":r.get::<_,String>(4)?,"environment":r.get::<_,String>(5)?,"revision":r.get::<_,i64>(6)?,"result":r.get::<_,String>(7)?,"detail":r.get::<_,String>(8)?,"ms":r.get::<_,i64>(9)?})))?;
     r.collect()
+}
+
+pub fn last_test(c: &Connection, r: &Route) -> rusqlite::Result<Option<Value>> {
+    c.query_row(
+        "SELECT ts,result,trace,ms FROM logs l
+      WHERE provider=?1 AND operation=?2 AND revision=?3 AND environment=?4
+      AND result NOT IN ('Configured','Started','Blocked')
+      AND detail != 'Existing request retained. No new dispatch.'
+      AND EXISTS (SELECT 1 FROM logs s WHERE s.trace=l.trace AND s.result='Started')
+      ORDER BY seq DESC LIMIT 1",
+        params![r.provider, r.operation, r.version, r.environment],
+        |row| {
+            Ok(
+                json!({"time":row.get::<_,String>(0)?,"result":row.get::<_,String>(1)?,
+        "trace":row.get::<_,String>(2)?,"ms":row.get::<_,i64>(3)?}),
+            )
+        },
+    )
+    .optional()
 }

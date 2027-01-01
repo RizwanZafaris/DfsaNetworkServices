@@ -62,10 +62,10 @@ pub fn preview(id: &str, op: Operation, unit: &str) -> Value {
             json!({"amount":amount,"currency":unit,"source":{"type":"token","token":"[token]"},"capture":false})
         }
         ("adyen", "card.methods") => {
-            json!({"merchantAccount":"[merchant]","amount":{"value":amount,"currency":unit}})
+            json!({"merchantAccount":"demo-merchant","amount":{"value":amount,"currency":unit}})
         }
         ("adyen", "card.accept") => {
-            json!({"amount":{"value":amount,"currency":unit},"merchantAccount":"[merchant]","reference":"VLT-DEMO-01","paymentMethod":{"type":"scheme","storedPaymentMethodId":"[token]"}})
+            json!({"amount":{"value":amount,"currency":unit},"merchantAccount":"demo-merchant","reference":"VLT-DEMO-01","paymentMethod":{"type":"scheme","storedPaymentMethodId":"[token]"}})
         }
         ("mpgs", "card.accept") => {
             json!({"apiOperation":"AUTHORIZE","order":{"amount":"123.45","currency":unit},"sourceOfFunds":{"type":"CARD","token":"[token]"}})
@@ -74,13 +74,13 @@ pub fn preview(id: &str, op: Operation, unit: &str) -> Value {
             json!({"clientReferenceInformation":{"code":"VLT-DEMO-01"},"processingInformation":{"capture":false},"orderInformation":{"amountDetails":{"totalAmount":"123.45","currency":unit}},"paymentInformation":{"paymentInstrument":{"id":"[token]"}}})
         }
         ("stripe", "card.issue") => {
-            json!({"cardholder":"[cardholder]","currency":ccy,"type":"virtual","status":"inactive"})
+            json!({"cardholder":"demo-cardholder","currency":ccy,"type":"virtual","status":"inactive"})
         }
         ("checkout", "card.issue") => {
-            json!({"cardholder_id":"[cardholder]","type":"virtual","issuing_program_id":"[programme]"})
+            json!({"cardholder_id":"demo-cardholder","type":"virtual","issuing_program_id":"demo-programme"})
         }
         ("adyen", "card.issue") => {
-            json!({"balanceAccountId":"[account]","type":"card","card":{"formFactor":"virtual"}})
+            json!({"balanceAccountId":"demo-account","type":"card","card":{"formFactor":"virtual"}})
         }
         _ => json!({}),
     };

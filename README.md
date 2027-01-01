@@ -14,7 +14,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --locked
 ```
 
-Open [the local console](http://127.0.0.1:4871). Select **Open callback test**, enable simulation, run a scenario and inspect its trace. Under **API routes**, choose a provider and operation to change the environment, sample currency, transport and timeout. Save before running another test. The schedule selector is in **Monitoring**.
+Open [the local console](http://127.0.0.1:4871). Under **API routes** select a provider, then an operation. Edit the sample fields and check the mapped request. **Validate sample** checks a disabled route locally. For sandbox routes, choose **Edit sample** to validate without dispatch. Use **Manage configuration** to save the environment, currency, transport and timeout. For a local test, enable simulation and run a scenario. Inspect the response and its activity trace. The schedule selector is in **Monitoring**.
 
 The console binds only to loopback. Use a separate local OS account and a private state directory. Do not expose this operator UI directly to a shared network. It has no staff login or production authorisation. It assumes a trusted local operator. For an isolated server test, run the same binary under an unprivileged account and use an approved private access path. Do not supply live keys, real personal information, card numbers or merchant documents.
 
@@ -33,9 +33,10 @@ The optional browser regression requires Node.js and Playwright with Chromium. A
 | Method and path | Contract |
 | --- | --- |
 | GET /health | Readiness of local configuration storage |
-| GET /v1/console | Provider catalogue, route versions, example mappings, latest logs and probe summaries |
+| GET /v1/console | Provider catalogue, route versions, editable sample fields, latest test per revision, logs and 24-hour probe summaries |
 | POST /v1/routes | Submit the full route returned by the console with the current version. Simulation or sandbox only. |
-| POST /v1/tests | Provider, operation, version, scenario and unique request_id. The request ID is a UUID. The result contains a trace. |
+| POST /v1/previews | Submit provider, operation, version and a values map keyed by the field names returned by the console. This validates a sample locally, even for disabled routes. It does not dispatch or count as a route test. |
+| POST /v1/tests | Provider, operation, version, scenario and unique request_id (UUID). An optional values map edits simulation parameters. Sandbox checks use only the server profile. The response includes a trace. |
 | GET /v1/logs | Up to 200 records, newest first. Use before with the last sequence to continue. |
 | POST /v1/monitor/{provider} | Check the registered health endpoint once. |
 | POST /v1/monitor/{provider}/schedule | Set seconds to 0, 60, 300, 900 or 3600. Zero means manual. |
